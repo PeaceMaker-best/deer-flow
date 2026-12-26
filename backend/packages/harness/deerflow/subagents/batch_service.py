@@ -22,6 +22,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.models.selection import authorize_selected_model
 from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
@@ -798,6 +799,11 @@ class SubagentBatchService:
                 existing = await find_submission(user_id=request.user_id, thread_id=request.thread_id, submission_key=request.submission_key, digest=digest)
                 if existing is not None:
                     return existing
+        if (selected_model := execution_spec.get("subagent_model_name")) is not None:
+            if not isinstance(selected_model, str) or not selected_model.strip():
+                raise ValueError("A configured model name is required.")
+            app_config = self._app_config or await run_assembly(get_app_config)
+            await run_assembly(authorize_selected_model, selected_model, context={**execution_spec, "user_id": owner}, app_config=app_config)
 
         total = len(request.items)
         if total < 1 or total > self._config.max_items_per_batch:
@@ -1033,13 +1039,20 @@ class SubagentBatchService:
 
                 config_data = {**config_data, "prompt_overlay": PromptOverlay.model_validate(config_data["prompt_overlay"])}
             config = SubagentConfig(**config_data)
+            selected_model = spec.get("subagent_model_name")
+            if selected_model is not None and (not isinstance(selected_model, str) or not selected_model.strip()):
+                raise ValueError("Invalid persisted child model selection.")
             app_config = self._app_config or await run_assembly(get_app_config)
             from deerflow.tools import get_available_tools
 
-            effective_model = resolve_subagent_model_name(
-                config,
-                spec.get("parent_model"),
-                app_config=app_config,
+            effective_model = (
+                selected_model
+                if selected_model is not None
+                else resolve_subagent_model_name(
+                    config,
+                    spec.get("parent_model"),
+                    app_config=app_config,
+                )
             )
             # Assemble off-loop: tool assembly may block on MCP cache
             # initialization, which must not stall the calling event loop (issue #5172).
@@ -1112,6 +1125,8 @@ class SubagentBatchService:
             executor_kwargs = {}
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
+            if selected_model is not None:
+                executor_kwargs["selected_model_name"] = selected_model
             if owner is not None and "mcp_agent_auth" in spec:
                 from deerflow.mcp.agent_auth import restore_agent_authority
 

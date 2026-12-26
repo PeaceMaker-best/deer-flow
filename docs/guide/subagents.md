@@ -107,6 +107,12 @@ and subagent tool restrictions on the final instances before creating the graph.
 
 Web chats accept direct model choices such as “ask MODEL to handle this”, “use MODEL for this turn”, and “from now on use MODEL”; Chinese equivalents are supported too. A child choice leaves the main model unchanged, a one-turn choice leaves defaults unchanged, and a conversation choice uses the existing browser-local thread override without changing account preferences. Choices resolve against available configurations and optional `models[].aliases`; ambiguous names or scopes show a selection card before execution, while delegation still requires enabled subagents (Ultra mode).
 
+An explicit child model choice also applies when the lead delegates through
+`batch_task`. The batch keeps that choice across worker restarts and retries,
+and the worker checks current model access before execution. Without an
+explicit choice, each worker still uses its configured model or inherits the
+lead model.
+
 If you use Steer while sub-agents are running, the original task cards keep showing progress while the run is active, including after reconnecting. The cards stay above your Steer message, even when tasks finish out of order. If a result cannot yet be matched to a task, its title stays visible. **Loading...** appears beside the title only while the chat fetches earlier messages. The cards keep the final status and any reported token usage when you reopen the chat.
 
 When a task starts after approval, its card stays at the original request. The status and expanded steps follow the run that executes the task. If the same message also calls another tool, loading older history keeps that tool’s output with its call.

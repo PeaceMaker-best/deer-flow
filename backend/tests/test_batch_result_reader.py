@@ -17,12 +17,14 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from support.postgres import asyncpg_test_url
 
+from deerflow.config.app_config import AppConfig
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.subagents import batch_service
+from deerflow.subagents.config import resolve_subagent_model_name
 
 tools_module = importlib.import_module("deerflow.tools.builtins.batch_task_tool")
 
@@ -107,13 +109,16 @@ def reader(service):
     return tools["read_batch_result"]
 
 
-async def submit(env):
+async def submit_receipt(env, *, selected_model=None):
     # Use the real batch submission tool; the fake executor replaces only paid work.
     from deerflow.subagents.config import SubagentConfig
 
     tool = {t.name: t for t in tools_module.bind_batch_tools(env.service)}["batch_task"]
     call_id = "submit-1"
     tool_runtime = runtime()
+    if selected_model is not None:
+        tool_runtime.context["subagent_model_name"] = selected_model
+    tool_runtime.config["metadata"] = {"model_name": "planner-model"}
     tool_runtime.state = {"messages": [AIMessage(content="", id="ai-submit-1", tool_calls=[{"name": "batch_task", "id": call_id, "args": {}}])]}
     with pytest.MonkeyPatch.context() as patcher:
         patcher.setattr(tools_module, "get_available_subagent_names", lambda **kwargs: ["general-purpose"])
@@ -127,7 +132,11 @@ async def submit(env):
             max_live_items=2,
             max_running_items=2,
         )
-    receipt = command.update["messages"][0]
+    return command.update["messages"][0]
+
+
+async def submit(env, *, selected_model=None):
+    receipt = await submit_receipt(env, selected_model=selected_model)
     assert receipt.status == "success", receipt.content
     return receipt.additional_kwargs["subagent_batch_id"]
 
@@ -192,6 +201,68 @@ async def test_real_submission_worker_reopen_and_toolnode_continuation(env):
     assert env.launches == launches  # Reads never schedule or re-execute work.
     assert document.keys() == {"id", "item_key", "position", "status", "attempt", "result", "result_truncated", "error", "stop_reason", "acceptance_criteria", "acceptance_verdict"}
     await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected_model", [None, "worker-model"], ids=["inherited", "explicit"])
+async def test_worker_reopen_uses_submitted_child_model(env, monkeypatch, selected_model):
+    model_names = ("planner-model", "worker-model")
+    app_config = AppConfig.model_validate(
+        {
+            "models": [{"name": name, "use": "support.batch_owner:OwnerModel", "model": "offline"} for name in model_names],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        }
+    )
+    env.service._app_config = app_config
+    batch = await submit(env, selected_model=selected_model)
+    assert await submit(env, selected_model="removed-worker-model") == batch
+    await env.service.stop()
+    await close_engine()
+    await init_engine_from_config(env.db)
+
+    class RecordingExecutor(batch_service.SubagentExecutor):
+        def __init__(self, *, config, parent_model, selected_model_name=None, **kwargs):
+            configured_models.append(selected_model_name or resolve_subagent_model_name(config, parent_model, app_config=app_config))
+            super().__init__(config=config, parent_model=parent_model, **kwargs)
+
+    configured_models = []
+    monkeypatch.setattr(batch_service, "SubagentExecutor", RecordingExecutor)
+    monkeypatch.setattr(batch_service, "resolve_subagent_model_name", resolve_subagent_model_name)
+    tools_models = []
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda *, model_name, **kwargs: tools_models.append(model_name) or [])
+    repository = SubagentBatchRepository(get_session_factory())
+    worker = batch_service.SubagentBatchService(repository=repository, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig(), app_config=app_config)
+    try:
+        await worker.run_once(now=datetime.now(UTC))
+        await asyncio.gather(*list(worker._executions.values()))
+        completed = await repository.get_batch(batch, user_id="user-1")
+        assert completed["status"] == "completed"
+        assert configured_models == tools_models == [selected_model or "planner-model"] * 2
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable_model, message", [("unknown-model", "not configured"), ("restricted-model", "not available for your role")], ids=["unconfigured", "forbidden"])
+async def test_batch_rejects_an_unavailable_child_model_at_submission(env, unavailable_model, message):
+    env.service._app_config = AppConfig.model_validate(
+        {
+            "models": [{"name": name, "use": "support.batch_owner:OwnerModel", "model": "offline"} for name in ("planner-model", "restricted-model")],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "authorization": {
+                "enabled": True,
+                "provider": {
+                    "use": "deerflow.authz.rbac:RbacAuthorizationProvider",
+                    "config": {"roles": {"user": {"models": {"deny": ["restricted-model"]}}}},
+                },
+            },
+        }
+    )
+    receipt = await submit_receipt(env, selected_model=unavailable_model)
+    assert receipt.status == "error"
+    assert message in receipt.content
+    assert await env.repo.list_by_thread("thread-1", user_id="user-1") == []
+    assert env.launches == 0
 
 
 @pytest.mark.asyncio

@@ -32,14 +32,20 @@ def executor_module(monkeypatch, tmp_path):
     module._shutdown_isolated_subagent_loop()
 
 
-def _executor(module, resolver, capacity=None):
+def _executor(module, resolver, capacity=None, selected_model_name=None):
     config = AppConfig.model_validate(
         {
             "models": [{"name": "owner-probe", "use": "support.batch_owner:OwnerModel", "model": "offline"}],
             "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
             "summarization": {"enabled": False},
             "tool_search": {"enabled": False},
-            "authorization": {"enabled": True, "provider": {"use": "deerflow.authz.rbac:RbacAuthorizationProvider", "config": {"roles": {"admin": {}, "user": {"tools": {"deny": ["owner_admin"]}}}}}},
+            "authorization": {
+                "enabled": True,
+                "provider": {
+                    "use": "deerflow.authz.rbac:RbacAuthorizationProvider",
+                    "config": {"roles": {"admin": {}, "user": {"tools": {"deny": ["owner_admin"]}, "models": {"deny": ["owner-probe"]}}}},
+                },
+            },
         }
     )
     return module.SubagentExecutor(
@@ -55,6 +61,7 @@ def _executor(module, resolver, capacity=None):
         authz_attributes={"old_grant": True},
         execution_capacity=capacity,
         principal_resolver=resolver,
+        selected_model_name=selected_model_name,
     )
 
 
@@ -95,6 +102,34 @@ async def test_identity_is_rechecked_after_capacity_wait(executor_module, tmp_pa
             assert executor.oauth_provider == "oidc" and executor.oauth_id == "current"
             assert executor.authz_attributes == {}
         assert capacity.snapshot().running == capacity.snapshot().queued == 0
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_pinned_worker_model_is_reauthorized_after_capacity_wait(executor_module, tmp_path):
+    capacity = SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=1))
+    role = "admin"
+
+    async def resolve():
+        return Principal(user_id="owner", role=role)
+
+    executor = _executor(executor_module, resolve, capacity, selected_model_name="owner-probe")
+    task = None
+    try:
+        async with capacity.slot():
+            task = asyncio.create_task(executor._aexecute("OWNER_CHILD:second"))
+            async with asyncio.timeout(5):
+                while capacity.snapshot().queued != 1:
+                    await asyncio.sleep(0)
+            role = "user"
+        result = await asyncio.wait_for(task, 20)
+        assert result.status == executor_module.SubagentStatus.FAILED
+        assert "selected model is not available" in result.error
+        assert result.started_at is None
+        assert not (tmp_path / "calls.jsonl").exists()
     finally:
         if task is not None and not task.done():
             task.cancel()

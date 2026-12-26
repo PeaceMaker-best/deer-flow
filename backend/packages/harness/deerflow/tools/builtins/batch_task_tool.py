@@ -446,6 +446,8 @@ async def batch_task(
         "is_internal": context.get("is_internal") is True,
         "authz_attributes": normalize_authz_attributes(context.get("authz_attributes")),
     }
+    if (selected_model := context.get("subagent_model_name")) is not None:
+        execution_spec["subagent_model_name"] = selected_model
     if owner is None:
         execution_spec["anonymous"] = True
     if THREAD_INCARNATION_CONTEXT_KEY in context:

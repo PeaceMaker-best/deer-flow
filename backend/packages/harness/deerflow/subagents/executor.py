@@ -1028,6 +1028,7 @@ class SubagentExecutor:
         parent_sandbox_skills: tuple[str, ...] | None = None,
         *,
         guardrail_recorder: Any | None = None,
+        selected_model_name: str | None = None,
     ):
         """Initialize the executor.
 
@@ -1097,8 +1098,12 @@ class SubagentExecutor:
         # Resolve eagerly only when it does not require loading config.yaml; otherwise defer
         # to _create_agent (which already loads app_config) so unit tests can construct
         # executors without a config file present.
-        if config.model != "inherit" or parent_model is not None or app_config is not None:
-            self.model_name: str | None = resolve_subagent_model_name(config, parent_model, app_config=app_config)
+        self._selected_model_name = selected_model_name
+        self.model_name: str | None
+        if selected_model_name is not None:
+            self.model_name = selected_model_name
+        elif config.model != "inherit" or parent_model is not None or app_config is not None:
+            self.model_name = resolve_subagent_model_name(config, parent_model, app_config=app_config)
         else:
             self.model_name = None
         # Resolve thinking_enabled: config explicit > False
@@ -1900,6 +1905,15 @@ class SubagentExecutor:
                             self._skill_authorization = None
                         except Exception as exc:
                             result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
+                            return result
+                    if self._selected_model_name is not None:
+                        from deerflow.models.selection import ModelAuthorizationUnavailableError, authorize_selected_model
+
+                        app_config = await run_assembly(self._get_resolved_app_config)
+                        try:
+                            await run_assembly(authorize_selected_model, self._selected_model_name, context=self._skill_authz_context(), app_config=app_config)
+                        except ValueError as exc:
+                            result.try_set_terminal(SubagentStatus.FAILED, error=str(exc), admission_failure=isinstance(exc, ModelAuthorizationUnavailableError))
                             return result
                     with result._state_lock:
                         if result.status.is_terminal:
